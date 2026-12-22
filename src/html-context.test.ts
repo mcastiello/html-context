@@ -1,364 +1,342 @@
-import { ActionDefinition, createStore, Reducer } from "@mcastiello/simple-store";
 import { HTMLContextElement, WebComponentEvents } from "./index";
 import { HTMLContextElementTag } from "./html-context";
 
-enum Action {
-  Initialise,
-  Update,
-  Destroy,
+type Context = {
+  value: string;
+};
+
+function createContextElement<T extends Record<string, unknown> = Context>() {
+  return document.createElement(HTMLContextElementTag) as HTMLContextElement<T>;
 }
 
-type Definitions = {
-  [Action.Initialise]: ActionDefinition<Action.Initialise, boolean>;
-  [Action.Update]: ActionDefinition<Action.Update, string>;
-  [Action.Destroy]: ActionDefinition<Action.Destroy, undefined>;
-};
-
-type State = {
-  init?: boolean;
-  value?: string;
-};
-
-type Context = {
-  flag?: boolean;
-  value?: string;
-};
-
 describe("HTML Context Element", () => {
-  const reducer = jest.fn<ReturnType<Reducer<State, Definitions>>, Parameters<Reducer<State, Definitions>>>(
-    (state = {}, action) => {
-      switch (action.type) {
-        case Action.Initialise:
-          return { ...state, init: action.payload };
-        case Action.Update:
-          return { ...state, value: action.payload };
-        case Action.Destroy:
-          return {};
-      }
-    },
-  );
-
-  beforeEach(() => {
-    reducer.mockClear();
+  afterEach(() => {
+    document.body.replaceChildren();
   });
 
-  test("The state propagates across the DOM tree", () => {
-    const callback = jest.fn();
-    const store = createStore(reducer);
+  test("propagates context updates through ordinary DOM elements and nested consumers", () => {
+    const parent = createContextElement();
+    const middle = createContextElement();
+    const child = createContextElement();
+    const wrapper = document.createElement("div");
+    const onContextUpdated = jest.fn();
 
-    const parent = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
+    child.addEventListener(WebComponentEvents.ContextUpdated, onContextUpdated);
+    wrapper.append(middle);
+    middle.append(child);
+    parent.append(wrapper);
+    document.body.append(parent);
+    onContextUpdated.mockClear();
 
-    const container = document.createElement("div");
+    const context = { value: "shared" };
+    parent.context = context;
 
-    const child = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onContextUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: { target: child, context }, bubbles: false, cancelable: false }),
+    );
+    expect(child.context).toBe(context);
+    expect(middle.context).toBe(context);
 
-    child.addEventListener(WebComponentEvents.Render, callback);
+    parent.context = undefined;
 
-    container.append(child);
+    expect(onContextUpdated).toHaveBeenCalledTimes(2);
+    expect(onContextUpdated).toHaveBeenLastCalledWith(
+      expect.objectContaining({ detail: { target: child, context: undefined } }),
+    );
+    expect(child.context).toBeUndefined();
+  });
 
-    parent.append(container);
+  test("inherits the current context on connection and reconnects to a new provider when moved", () => {
+    const firstParent = createContextElement();
+    const secondParent = createContextElement();
+    const child = createContextElement();
+    const onContextUpdated = jest.fn();
 
+    firstParent.context = { value: "first" };
+    secondParent.context = { value: "second" };
+    child.addEventListener(WebComponentEvents.ContextUpdated, onContextUpdated);
+    firstParent.append(child);
+    document.body.append(firstParent, secondParent);
+
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onContextUpdated).toHaveBeenLastCalledWith(
+      expect.objectContaining({ detail: { target: child, context: firstParent.context } }),
+    );
+
+    child.remove();
+    onContextUpdated.mockClear();
+    firstParent.context = { value: "updated first" };
+
+    expect(onContextUpdated).not.toHaveBeenCalled();
+    expect(child.context).toBeUndefined();
+
+    secondParent.append(child);
+
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onContextUpdated).toHaveBeenLastCalledWith(
+      expect.objectContaining({ detail: { target: child, context: secondParent.context } }),
+    );
+    expect(child.context).toBe(secondParent.context);
+
+    firstParent.context = { value: "stale" };
+
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+
+    document.body.append(child);
+
+    expect(onContextUpdated).toHaveBeenCalledTimes(2);
+    expect(onContextUpdated).toHaveBeenLastCalledWith(
+      expect.objectContaining({ detail: { target: child, context: undefined } }),
+    );
+    expect(child.context).toBeUndefined();
+  });
+
+  test("uses the nearest context and restores inheritance when a local context is cleared", () => {
+    const parent = createContextElement();
+    const middle = createContextElement();
+    const child = createContextElement();
+    const onContextUpdated = jest.fn();
+    const localContext = { value: "local" };
+    const latestParentContext = { value: "latest" };
+
+    parent.context = { value: "original" };
+    child.addEventListener(WebComponentEvents.ContextUpdated, onContextUpdated);
+    parent.append(middle);
+    middle.append(child);
     document.body.append(parent);
 
-    parent.store = store;
+    expect(child.context).toBe(parent.context);
+    onContextUpdated.mockClear();
 
-    store.dispatch(Action.Initialise, true);
+    middle.context = localContext;
 
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ state: { init: true } }) }),
+    expect(child.context).toBe(localContext);
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onContextUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: { target: child, context: localContext } }),
     );
+    onContextUpdated.mockClear();
+    parent.context = latestParentContext;
 
-    callback.mockClear();
+    expect(onContextUpdated).not.toHaveBeenCalled();
+    expect(child.context).toBe(localContext);
 
-    container.removeChild(child);
+    middle.context = undefined;
 
-    store.dispatch(Action.Update, "test");
-
-    expect(callback).not.toHaveBeenCalled();
-
-    container.append(child);
-
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ state: { init: true, value: "test" } }) }),
+    expect(child.context).toBe(latestParentContext);
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onContextUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: { target: child, context: latestParentContext } }),
     );
-    document.body.removeChild(parent);
   });
 
-  test("The rendering is only triggered by observed actions", () => {
-    const callback = jest.fn();
-    const store = createStore(reducer);
+  test("looks up context in a subtree before it is attached to the document", () => {
+    const parent = createContextElement();
+    const child = createContextElement();
+    const context = { value: "detached" };
+    const onContextUpdated = jest.fn();
 
-    class ChildContext extends HTMLContextElement<Context, State, Action> {
-      get observedActions(): Action[] | undefined {
-        return [Action.Update];
-      }
-    }
-    customElements.define("child-store-context", ChildContext);
+    child.addEventListener(WebComponentEvents.ContextUpdated, onContextUpdated);
+    parent.context = context;
+    parent.append(child);
 
-    const parent = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
+    expect(child.context).toBe(context);
 
-    const container = document.createElement("div");
+    child.remove();
+    onContextUpdated.mockClear();
+    parent.context = { value: "updated detached context" };
 
-    const child = document.createElement("child-store-context") as HTMLContextElement<Context, State, Action>;
+    expect(onContextUpdated).not.toHaveBeenCalled();
+    expect(child.context).toBeUndefined();
+  });
 
-    container.append(child);
+  test("propagates context across a shadow root", () => {
+    const parent = createContextElement();
+    const host = document.createElement("div");
+    const child = createContextElement();
+    const onContextUpdated = jest.fn();
 
-    parent.append(container);
-
+    child.addEventListener(WebComponentEvents.ContextUpdated, onContextUpdated);
+    host.attachShadow({ mode: "open" }).append(child);
+    parent.append(host);
     document.body.append(parent);
+    onContextUpdated.mockClear();
 
-    child.addEventListener(WebComponentEvents.Render, callback);
+    const context = { value: "shadow" };
+    parent.context = context;
 
-    parent.store = store;
-
-    callback.mockClear();
-
-    store.dispatch(Action.Initialise, true);
-
-    expect(callback).not.toHaveBeenCalled();
-
-    callback.mockClear();
-
-    store.dispatch(Action.Update, "test");
-
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ state: { init: true, value: "test" } }) }),
-    );
-    document.body.removeChild(parent);
+    expect(child.context).toBe(context);
+    expect(onContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onContextUpdated).toHaveBeenCalledWith(expect.objectContaining({ detail: { target: child, context } }));
   });
 
-  test("The context propagates across the DOM tree", () => {
-    const callback = jest.fn();
-    const parent = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
+  test("keeps propagating context after the provider clears its event listeners", () => {
+    const parent = createContextElement();
+    const child = createContextElement();
+    const onParentContextUpdated = jest.fn();
+    const onChildContextUpdated = jest.fn();
 
-    const container = document.createElement("div");
-
-    const child = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    child.addEventListener(WebComponentEvents.Render, callback);
-
-    container.append(child);
-
-    parent.append(container);
-
+    parent.addEventListener(WebComponentEvents.ContextUpdated, onParentContextUpdated);
+    child.addEventListener(WebComponentEvents.ContextUpdated, onChildContextUpdated);
+    parent.append(child);
     document.body.append(parent);
+    onChildContextUpdated.mockClear();
 
-    parent.context = { flag: true };
+    parent.clearEventListeners();
 
-    expect(child.context?.flag).toEqual(true);
+    const context = { value: "shared" };
+    parent.context = context;
 
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ context: { flag: true } }) }),
-    );
-
-    if (child.context) {
-      child.context.flag = false;
-    }
-
-    expect(parent.context?.flag).toEqual(false);
-
-    document.body.removeChild(parent);
+    expect(onParentContextUpdated).not.toHaveBeenCalled();
+    expect(onChildContextUpdated).toHaveBeenCalledTimes(1);
+    expect(onChildContextUpdated).toHaveBeenCalledWith(expect.objectContaining({ detail: { target: child, context } }));
   });
 
-  test("The closest element is always the one providing the context", () => {
-    const callback = jest.fn();
-    const parent = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
+  test("passes a store as a context value without subscribing to it", () => {
+    const store = { subscribe: jest.fn() };
+    const parent = createContextElement<{ store: typeof store }>();
+    const child = createContextElement<{ store: typeof store }>();
 
-    const container = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    const child = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    child.addEventListener(WebComponentEvents.Render, callback);
-
-    container.append(child);
-
-    parent.append(container);
-
+    parent.append(child);
     document.body.append(parent);
+    parent.context = { store };
 
-    parent.context = { flag: true };
-
-    expect(child.context?.flag).toEqual(true);
-
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ context: { flag: true } }) }),
-    );
-
-    if (child.context) {
-      child.context.flag = false;
-    }
-
-    expect(parent.context?.flag).toEqual(false);
-
-    // Assign a completely different object to an element in the middle
-    container.context = { value: "test" };
-
-    expect(child.context?.value).toEqual("test");
-
-    expect(parent.context).toEqual({ flag: false });
-
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ context: { value: "test" } }) }),
-    );
-
-    document.body.removeChild(parent);
+    expect(child.context?.store).toBe(store);
+    expect(store.subscribe).not.toHaveBeenCalled();
   });
 
-  test("The rendering is triggered by updating observed attributes", () => {
-    const callback = jest.fn();
+  test("initialises once and emits connected and disconnected events on each connection", () => {
+    const element = createContextElement();
+    const events: string[] = [];
+    const onInitialised = jest.fn((event) => events.push(event.type));
+    const onConnected = jest.fn((event) => events.push(event.type));
+    const onDisconnected = jest.fn((event) => events.push(event.type));
 
-    class AttributeContext extends HTMLContextElement<Context, State, Action> {
+    element.addEventListener(WebComponentEvents.Initialised, onInitialised);
+    element.addEventListener(WebComponentEvents.Connected, onConnected);
+    element.addEventListener(WebComponentEvents.Disconnected, onDisconnected);
+
+    expect(element.isInitialised).toBe(false);
+
+    document.body.append(element);
+    element.remove();
+    document.body.append(element);
+    element.remove();
+
+    expect(element.isInitialised).toBe(true);
+    expect(events).toEqual([
+      WebComponentEvents.Initialised,
+      WebComponentEvents.Connected,
+      WebComponentEvents.Disconnected,
+      WebComponentEvents.Connected,
+      WebComponentEvents.Disconnected,
+    ]);
+    const lifecycleEvent = expect.objectContaining({
+      detail: { target: element },
+      bubbles: false,
+      cancelable: false,
+    });
+    expect(onInitialised).toHaveBeenCalledWith(lifecycleEvent);
+    expect(onConnected).toHaveBeenCalledWith(lifecycleEvent);
+    expect(onDisconnected).toHaveBeenCalledWith(lifecycleEvent);
+  });
+
+  test("tracks observed attributes and reports additions, updates, and removals", () => {
+    class AttributeContext extends HTMLContextElement<Context> {
       static get observedAttributes() {
-        return ["test", "flag"];
+        return ["example", "flag"];
       }
     }
-    customElements.define("child-attribute-context", AttributeContext);
 
-    const context = document.createElement("child-attribute-context") as HTMLContextElement<Context, State, Action>;
+    customElements.define("attribute-context", AttributeContext);
 
-    context.setAttribute("test", "value");
+    const element = document.createElement("attribute-context") as AttributeContext;
+    const onAttributeChanged = jest.fn();
+    element.addEventListener(WebComponentEvents.AttributeChanged, onAttributeChanged);
 
-    document.body.append(context);
+    expect(element.monitoredAttributes).toEqual({ example: undefined, flag: undefined });
+    element.setAttribute("example", "initial");
+    document.body.append(element);
 
-    context.addEventListener(WebComponentEvents.Render, callback);
-
-    callback.mockClear();
-
-    expect(context.monitoredAttributes).toEqual({ test: "value", flag: undefined });
-
-    context.setAttribute("test", "update");
-
-    expect(context.monitoredAttributes).toEqual({ test: "update", flag: undefined });
-
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ attributes: { test: "update" } }) }),
+    expect(element.monitoredAttributes).toEqual({ example: "initial", flag: undefined });
+    expect(onAttributeChanged).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        detail: { target: element, attributeName: "example", oldValue: null, newValue: "initial" },
+      }),
     );
 
-    context.setAttribute("flag", "true");
+    element.setAttribute("example", "updated");
 
-    expect(context.monitoredAttributes).toEqual({ test: "update", flag: "true" });
-
-    context.removeAttribute("flag");
-
-    expect(context.monitoredAttributes).toEqual({ test: "update", flag: undefined });
-
-    document.body.removeChild(context);
-  });
-
-  test("Can remove all listeners in one go", () => {
-    const callback = jest.fn();
-    const parent = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    const container = document.createElement("div");
-
-    const child = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    child.addEventListener(WebComponentEvents.Render, callback);
-
-    container.append(child);
-
-    parent.append(container);
-
-    parent.context = { flag: true };
-
-    document.body.append(parent);
-
-    expect(callback).toHaveBeenCalled();
-
-    callback.mockClear();
-
-    child.clearEventListeners();
-
-    expect(callback).not.toHaveBeenCalled();
-
-    child.addEventListener(WebComponentEvents.Render, callback, true);
-
-    parent.context = { value: "test" };
-
-    expect(callback).toHaveBeenCalled();
-
-    document.body.removeChild(parent);
-  });
-
-  test("Context can propagate through the Shadow DOM", () => {
-    const callback = jest.fn();
-
-    class ShadowContext extends HTMLContextElement<Context, State, Action> {
-      constructor() {
-        super();
-        this.addEventListener(WebComponentEvents.Initialised, () => {
-          this.attachShadow({ mode: "open" });
-        });
-      }
-    }
-    customElements.define("shadow-context", ShadowContext);
-
-    const parent = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    const shadow = document.createElement("shadow-context") as ShadowContext;
-
-    const container = document.createElement("div");
-
-    const child = document.createElement(HTMLContextElementTag) as HTMLContextElement<Context, State, Action>;
-
-    child.addEventListener(WebComponentEvents.Render, callback);
-
-    container.append(child);
-
-    parent.append(shadow);
-
-    document.body.append(parent);
-
-    shadow.shadowRoot?.append(container);
-
-    parent.context = { flag: true };
-
-    expect(child.context?.flag).toEqual(true);
-
-    expect(callback).toHaveBeenCalledWith(
-      expect.objectContaining({ detail: expect.objectContaining({ context: { flag: true } }) }),
+    expect(element.monitoredAttributes).toEqual({ example: "updated", flag: undefined });
+    expect(onAttributeChanged).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        detail: { target: element, attributeName: "example", oldValue: "initial", newValue: "updated" },
+      }),
     );
 
-    document.body.removeChild(parent);
+    element.removeAttribute("example");
+    element.setAttribute("ignored", "value");
+
+    expect(element.monitoredAttributes).toEqual({ example: undefined, flag: undefined });
+    expect(onAttributeChanged).toHaveBeenCalledTimes(3);
+    expect(onAttributeChanged).toHaveBeenNthCalledWith(
+      3,
+      expect.objectContaining({
+        detail: { target: element, attributeName: "example", oldValue: "updated", newValue: null },
+      }),
+    );
   });
 
-  test("Make sure the DOM elements are updated", () => {
-    class ContextComponent extends HTMLContextElement<Context, State, Action> {
-      constructor() {
-        super();
-        this.addEventListener(WebComponentEvents.Initialised, () => {
-          this.innerHTML = "<span></span>";
-        });
-      }
+  test("deduplicates listeners and removes only the matching capture option", () => {
+    const element = createContextElement();
+    const listener = jest.fn();
 
-      render() {
-        const span = this.querySelector("span");
-        if (span) {
-          span.textContent = this.state?.value || this.context?.value || null;
-        }
-      }
-    }
-    customElements.define("ctx-component", ContextComponent);
+    element.addEventListener(WebComponentEvents.ContextUpdated, listener);
+    element.addEventListener(WebComponentEvents.ContextUpdated, listener, { capture: false });
+    element.addEventListener(WebComponentEvents.ContextUpdated, listener, true);
+    element.context = { value: "first" };
 
-    document.body.innerHTML = `
-      <html-context class="context">
-        <div class="container">
-          <ctx-component class="component"></ctx-component>
-        </div>
-      </html-context>
-    `;
+    expect(listener).toHaveBeenCalledTimes(2);
 
-    const store = createStore(reducer);
-    const container = document.body.querySelector(".context") as HTMLContextElement<Context, State, Action>;
-    container.context = {
-      value: "-",
-    };
-    container.store = store;
+    element.removeEventListener(WebComponentEvents.ContextUpdated, listener, { capture: true });
+    element.removeEventListener(WebComponentEvents.ContextUpdated, listener, true);
+    element.context = { value: "second" };
 
-    expect(document.body.querySelector(".component span")?.textContent).toEqual("-");
+    expect(listener).toHaveBeenCalledTimes(3);
 
-    store.dispatch(Action.Update, "test");
+    element.removeEventListener(WebComponentEvents.ContextUpdated, listener);
+    element.context = { value: "third" };
 
-    expect(document.body.querySelector(".component span")?.textContent).toEqual("test");
+    expect(listener).toHaveBeenCalledTimes(3);
+  });
+
+  test("clears every listener for one event or all events", () => {
+    const element = createContextElement();
+    const first = jest.fn();
+    const second = jest.fn();
+    const onClick = jest.fn();
+
+    element.addEventListener(WebComponentEvents.ContextUpdated, first);
+    element.addEventListener(WebComponentEvents.ContextUpdated, second, { capture: true });
+    element.addEventListener("click", onClick);
+
+    element.clearEventListeners(WebComponentEvents.ContextUpdated);
+    element.context = { value: "first" };
+    element.click();
+
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    expect(onClick).toHaveBeenCalledTimes(1);
+
+    element.addEventListener(WebComponentEvents.ContextUpdated, first);
+    element.clearEventListeners();
+    element.context = { value: "second" };
+    element.click();
+
+    expect(first).not.toHaveBeenCalled();
+    expect(onClick).toHaveBeenCalledTimes(1);
   });
 });
