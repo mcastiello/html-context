@@ -1,43 +1,27 @@
 import {
   EventListener,
-  GenericAction,
-  GenericState,
   IHTMLContextElement,
-  Store,
   StoredListener,
   WebComponentAttributeChangedEventPayload,
   WebComponentContextUpdatedEventPayload,
   WebComponentEvent,
-  WebComponentEventOf,
   WebComponentEventPayload,
   WebComponentEvents,
-  WebComponentRenderEventPayload,
-  WebComponentStoreConnectedEventPayload,
 } from "./types";
 
 export const HTMLContextElementTag: string = "html-context";
 
-export class HTMLContextElement<
-    Context extends Record<string, unknown> = Record<string, unknown>,
-    State extends GenericState = GenericState,
-    Actions extends GenericAction = GenericAction,
-  >
+export class HTMLContextElement<Context extends Record<string, unknown> = Record<string, unknown>>
   extends HTMLElement
-  implements IHTMLContextElement<Context, State, Actions>
-{
+  implements IHTMLContextElement<Context> {
   #internalContext: Context | undefined;
-  #externalContext: Context | undefined;
-  #internalStore: Store<State, Actions> | undefined;
-  #externalStore: Store<State, Actions> | undefined;
-  #state: State | undefined;
+  #contextParent: HTMLContextElement<Context> | undefined;
+  #lastContextWasDefined = false;
   #initialised = false;
-  #clearStoreSubscription: (() => void) | undefined;
-  #removeStoreListener: (() => void) | undefined;
-  #removeContextListener: (() => void) | undefined;
   #monitoredAttributes: Record<string, string | undefined> = {};
 
   #eventMap: Partial<{
-    [Event in WebComponentEvent]: StoredListener<Event, Context, State, Actions>[];
+    [Event in WebComponentEvent]: StoredListener<Event, Context>[];
   }> = {};
 
   static get observedAttributes(): string[] {
@@ -52,10 +36,6 @@ export class HTMLContextElement<
     });
   }
 
-  get observedActions(): Actions[] | undefined {
-    return undefined;
-  }
-
   get isInitialised() {
     return this.#initialised;
   }
@@ -64,16 +44,12 @@ export class HTMLContextElement<
     return this.#monitoredAttributes;
   }
 
-  protected get state() {
-    return this.#state;
-  }
-
   connectedCallback() {
     if (!this.#initialised) {
       this.#initialised = true;
 
       this.dispatchEvent(
-        new CustomEvent<WebComponentEventPayload<Context, State, Actions>>(WebComponentEvents.Initialised, {
+        new CustomEvent<WebComponentEventPayload<Context>>(WebComponentEvents.Initialised, {
           detail: {
             target: this,
           },
@@ -83,7 +59,7 @@ export class HTMLContextElement<
       );
     }
     this.dispatchEvent(
-      new CustomEvent<WebComponentEventPayload<Context, State, Actions>>(WebComponentEvents.Connected, {
+      new CustomEvent<WebComponentEventPayload<Context>>(WebComponentEvents.Connected, {
         detail: {
           target: this,
         },
@@ -96,12 +72,15 @@ export class HTMLContextElement<
       this.#monitoredAttributes[attribute] = this.getAttribute(attribute) || undefined;
     });
 
-    this.#connectToStore();
+    const context = this.context;
+    if (this.#internalContext === undefined && (context !== undefined || this.#lastContextWasDefined)) {
+      this.#notifyContextUpdate(context);
+    }
   }
 
   disconnectedCallback() {
     this.dispatchEvent(
-      new CustomEvent<WebComponentEventPayload<Context, State, Actions>>(WebComponentEvents.Disconnected, {
+      new CustomEvent<WebComponentEventPayload<Context>>(WebComponentEvents.Disconnected, {
         detail: {
           target: this,
         },
@@ -109,86 +88,58 @@ export class HTMLContextElement<
         cancelable: false,
       }),
     );
-    this.#clearStoreSubscription?.();
-    this.#removeContextListener?.();
-    this.#removeStoreListener?.();
+    this.#disconnectFromContext();
   }
 
   attributeChangedCallback(attributeName: string, oldValue: string | null, newValue: string | null) {
     this.dispatchEvent(
-      new CustomEvent<WebComponentAttributeChangedEventPayload<Context, State, Actions>>(
-        WebComponentEvents.AttributeChanged,
-        {
-          detail: {
-            target: this,
-            attributeName,
-            oldValue,
-            newValue,
-          },
-          bubbles: false,
-          cancelable: false,
+      new CustomEvent<WebComponentAttributeChangedEventPayload<Context>>(WebComponentEvents.AttributeChanged, {
+        detail: {
+          target: this,
+          attributeName,
+          oldValue,
+          newValue,
         },
-      ),
+        bubbles: false,
+        cancelable: false,
+      }),
     );
 
     this.#monitoredAttributes[attributeName] = newValue || undefined;
-
-    this.#renderComponent();
   }
 
-  #onExternalContextUpdate = ({
-    detail: { context },
-  }: WebComponentEventOf<WebComponentEvents.ContextUpdated, Context, State, Actions>) => {
-    this.#externalContext = context;
-    this.#notifyContextUpdate();
+  #onExternalContextUpdate = (event: Event) => {
+    const context = this.context;
+    if (event.currentTarget === this.#contextParent) {
+      this.#notifyContextUpdate(context);
+    }
   };
 
   protected get parentContext(): Context | undefined {
-    if (!this.#externalContext) {
-      const container = this.contextContainer;
+    const container = this.contextContainer;
+    if (this.#internalContext === undefined && container !== this.#contextParent) {
+      this.#disconnectFromContext();
+      this.#contextParent = container;
       if (container) {
-        this.#externalContext = container.context;
-        container.addEventListener(WebComponentEvents.ContextUpdated, this.#onExternalContextUpdate);
-        this.#removeContextListener = () => {
-          this.#externalContext = undefined;
-          this.#removeContextListener = undefined;
-          this.contextContainer?.removeEventListener(WebComponentEvents.ContextUpdated, this.#onExternalContextUpdate);
-        };
-        if (this.#externalContext) {
-          this.#notifyContextUpdate();
-        }
+        // Keep context subscriptions separate from listeners managed by clearEventListeners.
+        super.addEventListener.call(container, WebComponentEvents.ContextUpdated, this.#onExternalContextUpdate);
       }
     }
-    return this.#externalContext;
+    return container?.context;
   }
 
-  #onExternalStoreUpdate = ({
-    detail: { store },
-  }: WebComponentEventOf<WebComponentEvents.StoreConnected, Context, State, Actions>) => {
-    this.#externalStore = store;
-    this.#connectToStore();
-  };
-
-  protected get parentStore(): Store<State, Actions> | undefined {
-    if (!this.#externalStore) {
-      const container = this.contextContainer;
-      if (container) {
-        this.#externalStore = container.store;
-        container.addEventListener(WebComponentEvents.StoreConnected, this.#onExternalStoreUpdate);
-        this.#removeStoreListener = () => {
-          this.#externalStore = undefined;
-          this.#removeStoreListener = undefined;
-          this.contextContainer?.removeEventListener(WebComponentEvents.StoreConnected, this.#onExternalStoreUpdate);
-        };
-        if (this.#externalStore) {
-          this.#connectToStore();
-        }
-      }
+  #disconnectFromContext() {
+    if (this.#contextParent) {
+      super.removeEventListener.call(
+        this.#contextParent,
+        WebComponentEvents.ContextUpdated,
+        this.#onExternalContextUpdate,
+      );
+      this.#contextParent = undefined;
     }
-    return this.#externalStore;
   }
 
-  protected get contextContainer(): HTMLContextElement<Context, State, Actions> | undefined {
+  protected get contextContainer(): HTMLContextElement<Context> | undefined {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     let container: Element | null | undefined = this;
     do {
@@ -198,95 +149,35 @@ export class HTMLContextElement<
   }
 
   get context() {
-    return this.#internalContext || this.parentContext;
+    return this.#internalContext ?? this.parentContext;
   }
 
   set context(value) {
     if (value) {
-      this.#removeContextListener?.();
+      this.#disconnectFromContext();
     }
     this.#internalContext = value;
 
-    this.#notifyContextUpdate();
+    this.#notifyContextUpdate(this.context);
   }
 
-  #notifyContextUpdate() {
+  #notifyContextUpdate(context: Context | undefined) {
+    this.#lastContextWasDefined = context !== undefined;
     this.dispatchEvent(
-      new CustomEvent<WebComponentContextUpdatedEventPayload<Context, State, Actions>>(
-        WebComponentEvents.ContextUpdated,
-        {
-          detail: {
-            target: this,
-            context: this.context,
-          },
-          bubbles: false,
-          cancelable: false,
+      new CustomEvent<WebComponentContextUpdatedEventPayload<Context>>(WebComponentEvents.ContextUpdated, {
+        detail: {
+          target: this,
+          context,
         },
-      ),
+        bubbles: false,
+        cancelable: false,
+      }),
     );
-
-    this.#renderComponent();
-  }
-
-  get store() {
-    return this.#internalStore || this.parentStore;
-  }
-
-  set store(value) {
-    if (value) {
-      this.#removeStoreListener?.();
-    }
-    this.#internalStore = value;
-
-    this.#connectToStore();
-  }
-
-  #connectToStore() {
-    this.#clearStoreSubscription?.();
-
-    const store = this.store;
-
-    if (store) {
-      const clear = store.subscribe((state) => {
-        this.#state = state;
-        this.#renderComponent();
-      }, this.observedActions);
-      this.#clearStoreSubscription = () => {
-        clear();
-        this.#state = undefined;
-        this.#clearStoreSubscription = undefined;
-
-        this.dispatchEvent(
-          new CustomEvent<WebComponentEventPayload<Context, State, Actions>>(WebComponentEvents.StoreDisconnected, {
-            detail: {
-              target: this,
-            },
-            bubbles: false,
-            cancelable: false,
-          }),
-        );
-      };
-      this.dispatchEvent(
-        new CustomEvent<WebComponentStoreConnectedEventPayload<Context, State, Actions>>(
-          WebComponentEvents.StoreConnected,
-          {
-            detail: {
-              target: this,
-              store,
-            },
-            bubbles: false,
-            cancelable: false,
-          },
-        ),
-      );
-    }
-
-    this.#renderComponent();
   }
 
   addEventListener<Event extends WebComponentEvent>(
     type: Event,
-    listener: EventListener<Event, Context, State, Actions>,
+    listener: EventListener<Event, Context>,
     options?: boolean | AddEventListenerOptions,
   ) {
     const useCapture = typeof options === "boolean" ? options : !!options?.capture;
@@ -304,7 +195,7 @@ export class HTMLContextElement<
 
   removeEventListener<Event extends WebComponentEvent>(
     type: Event,
-    listener: EventListener<Event, Context, State, Actions>,
+    listener: EventListener<Event, Context>,
     options?: boolean | EventListenerOptions,
   ) {
     const useCapture = typeof options === "boolean" ? options : !!options?.capture;
@@ -319,33 +210,13 @@ export class HTMLContextElement<
 
   clearEventListeners<Event extends WebComponentEvent>(type?: Event) {
     if (type) {
-      const list: StoredListener<Event, Context, State, Actions>[] | undefined = this.#eventMap[type];
-      list?.forEach(({ listener, useCapture }) => this.removeEventListener(type, listener, useCapture));
+      const list: StoredListener<Event, Context>[] | undefined = this.#eventMap[type];
+      list?.slice().forEach(({ listener, useCapture }) => this.removeEventListener(type, listener, useCapture));
 
       delete this.#eventMap[type];
     } else {
       const types = Object.keys(this.#eventMap) as WebComponentEvent[];
       types.forEach((eventType) => this.clearEventListeners(eventType));
-    }
-  }
-
-  render() {}
-
-  #renderComponent() {
-    if (this.isInitialised) {
-      this.dispatchEvent(
-        new CustomEvent<WebComponentRenderEventPayload<Context, State, Actions>>(WebComponentEvents.Render, {
-          detail: {
-            target: this,
-            state: this.state,
-            context: this.context,
-            attributes: this.monitoredAttributes,
-          },
-          bubbles: false,
-          cancelable: false,
-        }),
-      );
-      this.render();
     }
   }
 }

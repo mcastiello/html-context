@@ -17,16 +17,18 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version-file: ./package.json
-      - name: Configure
-        run: |
-          echo //registry.npmjs.org/:_authToken=${{secrets.NPM_TOKEN}} >> ~/.npmrc
+          node-version: 24
+          registry-url: https://registry.npmjs.org
       - name: Install
-        run: yarn install
+        run: pnpm install --frozen-lockfile
       - name: Build
-        run: yarn build
+        run: pnpm build
       - name: Release
-        run: yarn publish --access=public
+        run: pnpm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
